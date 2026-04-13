@@ -3,7 +3,9 @@ package com.example.service;
 import com.example.model.User;
 import com.example.model.UserRole;
 import jakarta.enterprise.context.ApplicationScoped;
-import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -16,21 +18,54 @@ public class UserService {
     private final ConcurrentHashMap<Long, User> users = new ConcurrentHashMap<>();
     private final AtomicLong idCounter = new AtomicLong(1);
     private final List<String> passwordHistory = new ArrayList<>();
+    private static final int MAX_PASSWORD_HISTORY = 10;
+    private final Object userCreationLock = new Object();
     
-    // BUG 1: Race condition in user creation - multiple threads can create users with same ID
     public User createUser(String username, String email, String password) {
         Long newId = idCounter.getAndIncrement();
         
-        // BUG 2: No validation for duplicate usernames/emails
-        User user = new User(newId, username, email, password, UserRole.USER);
-        
-        // BUG 3: Password stored in plain text (security issue)
-        users.put(newId, user);
-        
-        // BUG 4: Password history not properly managed - potential memory leak
-        passwordHistory.add(password);
-        
-        return user;
+        synchronized (userCreationLock) {
+            if (isUsernameExists(username) || isEmailExists(email)) {
+                throw new IllegalArgumentException("Username or email already exists");
+            }
+            
+            String hashedPassword = hashPassword(password);
+            User user = new User(newId, username, email, hashedPassword, UserRole.USER);
+            users.put(newId, user);
+            
+            if (passwordHistory.size() >= MAX_PASSWORD_HISTORY) {
+                passwordHistory.remove(0);
+            }
+            passwordHistory.add(hashedPassword);
+            
+            return user;
+        }
+    }
+    
+    private boolean isUsernameExists(String username) {
+        return users.values().stream()
+                .anyMatch(user -> user.getUsername().equals(username));
+    }
+    
+    private boolean isEmailExists(String email) {
+        return users.values().stream()
+                .anyMatch(user -> user.getEmail().equals(email));
+    }
+    
+    private String hashPassword(String password) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] encodedHash = digest.digest(password.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hexString = new StringBuilder();
+            for (byte b : encodedHash) {
+                String hex = Integer.toHexString(0xff & b);
+                if (hex.length() == 1) hexString.append('0');
+                hexString.append(hex);
+            }
+            return hexString.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException("Password hashing failed", e);
+        }
     }
     
     public Optional<User> findUserById(Long id) {
@@ -47,32 +82,35 @@ public class UserService {
         return new ArrayList<>(users.values());
     }
     
-    // BUG 5: Deep bug - Complex business logic with race condition and state inconsistency
     public boolean updateUserPassword(Long userId, String oldPassword, String newPassword) {
         User user = users.get(userId);
         if (user == null) {
             return false;
         }
         
-        // Race condition: user object might be modified by another thread
-        if (!user.getPassword().equals(oldPassword)) {
-            user.incrementLoginAttempts();
+        synchronized (user) {
+            String hashedOldPassword = hashPassword(oldPassword);
             
-            // BUG: No proper lock management - potential for inconsistent state
-            if (user.getLoginAttempts() > 3) {
-                user.setActive(false); // This might conflict with other operations
+            if (!user.getPassword().equals(hashedOldPassword)) {
+                user.incrementLoginAttempts();
+                
+                if (user.getLoginAttempts() > 3) {
+                    user.setActive(false);
+                }
+                return false;
             }
-            return false;
+            
+            String hashedNewPassword = hashPassword(newPassword);
+            user.setPassword(hashedNewPassword);
+            user.resetLoginAttempts();
+            
+            if (passwordHistory.size() >= MAX_PASSWORD_HISTORY) {
+                passwordHistory.remove(0);
+            }
+            passwordHistory.add(hashedNewPassword);
+            
+            return true;
         }
-        
-        // Update password without proper synchronization
-        user.setPassword(newPassword);
-        user.resetLoginAttempts();
-        
-        // Add to password history without size limit (potential memory issue)
-        passwordHistory.add(newPassword);
-        
-        return true;
     }
     
     public boolean deleteUser(Long userId) {
@@ -82,26 +120,45 @@ public class UserService {
     
     public boolean authenticateUser(String username, String password) {
         Optional<User> userOpt = findUserByUsername(username);
+        String hashedInputPassword = hashPassword(password);
+        
         if (userOpt.isEmpty()) {
+            constantTimeComparison(hashedInputPassword, hashPassword("dummy_password"));
             return false;
         }
         
         User user = userOpt.get();
-        if (!user.isActive()) {
-            return false;
+        synchronized (user) {
+            if (!user.isActive()) {
+                constantTimeComparison(hashedInputPassword, user.getPassword());
+                return false;
+            }
+            
+            boolean passwordMatch = constantTimeComparison(hashedInputPassword, user.getPassword());
+            
+            if (passwordMatch) {
+                user.resetLoginAttempts();
+            } else {
+                user.incrementLoginAttempts();
+                if (user.getLoginAttempts() > 3) {
+                    user.setActive(false);
+                }
+            }
+            
+            return passwordMatch;
+        }
+    }
+    
+    private boolean constantTimeComparison(String a, String b) {
+        byte[] aBytes = a.getBytes(StandardCharsets.UTF_8);
+        byte[] bBytes = b.getBytes(StandardCharsets.UTF_8);
+        
+        int result = 0;
+        for (int i = 0; i < aBytes.length && i < bBytes.length; i++) {
+            result |= aBytes[i] ^ bBytes[i];
         }
         
-        // BUG: Timing attack vulnerability - response time differs based on user existence
-        if (user.getPassword().equals(password)) {
-            user.resetLoginAttempts();
-            return true;
-        } else {
-            user.incrementLoginAttempts();
-            if (user.getLoginAttempts() > 3) {
-                user.setActive(false);
-            }
-            return false;
-        }
+        return result == 0 && aBytes.length == bBytes.length;
     }
     
     public int getUserCount() {
