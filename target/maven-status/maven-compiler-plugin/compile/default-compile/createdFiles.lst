@@ -1,0 +1,9 @@
+com\example\resource\UserResource$PasswordUpdateRequest.class
+com\example\resource\UserResource$AuthenticationRequest.class
+com\example\BuggyQuarkusApp.class
+com\example\BuggyQuarkusApp$MyApp.class
+com\example\resource\UserResource$UserCreationRequest.class
+com\example\service\UserService.class
+com\example\model\UserRole.class
+com\example\model\User.class
+com\example\resource\UserResource.class
